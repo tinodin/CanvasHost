@@ -27,7 +27,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          submodules: recursive
+          submodules: false
+
+      - name: Checkout submodules
+        run: |
+          git submodule update --init --recursive -- \
+            third-party/Simple-Web-Server \
+            third-party/TPCircularBuffer \
+            third-party/build-deps \
+            third-party/doxyconfig \
+            third-party/glad \
+            third-party/libdisplaydevice \
+            third-party/lizardbyte-common \
+            third-party/moonlight-common-c \
+            third-party/tray
+
+      - name: Checkout libvirtualhid
+        run: |
+          # The gitlink points at a commit that is not published to LizardByte/libvirtualhid.
+          # Use the public parent commit and apply the native relative mouse change locally.
+          rm -rf third-party/libvirtualhid
+          git clone https://github.com/LizardByte/libvirtualhid.git third-party/libvirtualhid
+          git -C third-party/libvirtualhid checkout 53e1a949fc0784af716b782ddfa6c647cafd1f05
+          git -C third-party/libvirtualhid apply "${GITHUB_WORKSPACE}/.github/patches/libvirtualhid-native-relative-display.patch"
 
       - name: Install dependencies
         timeout-minutes: 5
