@@ -192,6 +192,11 @@ jobs:
         env:
           SHOULD_SIGN: "false"
         run: |
+          # The headless Intel runner has no interactive Finder session, so the Finder
+          # layout AppleScript times out. Keep the app and Applications symlink in the
+          # DMG but skip the cosmetic Finder positions.
+          printf '\nset(CPACK_DMG_DS_STORE_SETUP_SCRIPT "")\n' >> build/CPackConfig.cmake
+
           # cpack can rarely fail with "hdiutil: create failed - Resource busy"
           # so let's allow 1 retry
           if ! cpack -G DragNDrop --config build/CPackConfig.cmake; then
