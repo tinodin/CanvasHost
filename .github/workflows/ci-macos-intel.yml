@@ -14,10 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  HOMEBREW_NO_AUTO_UPDATE: 1
-  HOMEBREW_NO_ENV_HINTS: 1
-  HOMEBREW_NO_INSTALL_CLEANUP: 1
-  MACOSX_DEPLOYMENT_TARGET: 14.2
+  MACOSX_DEPLOYMENT_TARGET: 14.4
 
 jobs:
   build_x86_64:
@@ -48,31 +45,118 @@ jobs:
       - name: Checkout libvirtualhid
         run: |
           # The gitlink points at a commit that is not published to LizardByte/libvirtualhid.
-          # Use the public parent commit and apply the native relative mouse change locally.
+          # Fetch the public parent commit only and apply the native relative mouse change locally.
           rm -rf third-party/libvirtualhid
-          git clone https://github.com/LizardByte/libvirtualhid.git third-party/libvirtualhid
-          git -C third-party/libvirtualhid checkout 53e1a949fc0784af716b782ddfa6c647cafd1f05
+          git init -q third-party/libvirtualhid
+          git -C third-party/libvirtualhid remote add origin https://github.com/LizardByte/libvirtualhid.git
+          git -C third-party/libvirtualhid fetch --depth 1 origin 53e1a949fc0784af716b782ddfa6c647cafd1f05
+          git -C third-party/libvirtualhid checkout -q FETCH_HEAD
           git -C third-party/libvirtualhid apply "${GITHUB_WORKSPACE}/.github/patches/libvirtualhid-native-relative-display.patch"
 
       - name: Install dependencies
-        timeout-minutes: 15
+        timeout-minutes: 10
+        env:
+          DEPS_PREFIX: ${{ runner.temp }}/canvashost-deps
+          DEPS_SOURCES: ${{ runner.temp }}/canvashost-deps-src
         run: |
-          unset HOMEBREW_NO_INSTALL_FROM_API
-          brew install \
-            cmake \
-            node \
-            pkgconf \
-            icu4c@78 \
-            miniupnpc \
-            openssl@3 \
-            opus \
-            qtbase \
-            qtsvg
+          set -euo pipefail
+          # Homebrew does not publish x86_64 macOS bottles for these formulae, so build the
+          # small libraries from pinned sources and use the preinstalled build tools and Qt.
+          cmake --version
+          ninja --version
+          pkg-config --version
+          node --version
+          npm --version
+
+          mkdir -p "${DEPS_PREFIX}" "${DEPS_SOURCES}"
+          export PKG_CONFIG_PATH=""
+          export PKG_CONFIG_LIBDIR="${DEPS_PREFIX}/lib/pkgconfig"
+
+          build_dep() {
+            local name="$1"
+            local url="$2"
+            local sha256="$3"
+            shift 3
+            local archive="${DEPS_SOURCES}/${name}.tar.gz"
+            curl -fL --retry 3 -o "${archive}" "${url}"
+            echo "${sha256}  ${archive}" | shasum -a 256 -c -
+            mkdir -p "${DEPS_SOURCES}/${name}"
+            tar -xzf "${archive}" -C "${DEPS_SOURCES}/${name}" --strip-components=1
+            cmake -S "${DEPS_SOURCES}/${name}" -B "${DEPS_SOURCES}/${name}-build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="${DEPS_PREFIX}" \
+              -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
+              "$@"
+            cmake --build "${DEPS_SOURCES}/${name}-build" --parallel "$(sysctl -n hw.ncpu)"
+            cmake --install "${DEPS_SOURCES}/${name}-build"
+          }
+
+          build_dep opus \
+            "https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz" \
+            "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1" \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DBUILD_SHARED_LIBS=OFF
+
+          build_dep miniupnpc \
+            "https://miniupnp.tuxfamily.org/files/miniupnpc-2.3.3.tar.gz" \
+            "d52a0afa614ad6c088cc9ddff1ae7d29c8c595ac5fdd321170a05f41e634bd1a" \
+            -DUPNPC_BUILD_TESTS=OFF \
+            -DUPNPC_BUILD_SAMPLE=OFF \
+            -DUPNPC_BUILD_SHARED=ON \
+            -DUPNPC_BUILD_STATIC=ON
+
+          # Use the macOS SDK libcurl without depending on Homebrew's curl closure.
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          curl_version="$(sed -n 's/^#define LIBCURL_VERSION "\([^"]*\)"/\1/p' "${sdk}/usr/include/curl/curlver.h")"
+          cat > "${DEPS_PREFIX}/lib/pkgconfig/libcurl.pc" <<EOF
+          prefix=${sdk}/usr
+          Name: libcurl
+          Description: macOS SDK libcurl
+          Version: ${curl_version}
+          Libs: -lcurl
+          Cflags: -I${sdk}/usr/include
+          EOF
+
+      - name: Install Qt
+        timeout-minutes: 5
+        env:
+          QT_ROOT: ${{ runner.temp }}/Qt/6.12.1/macos
+          QT_PACKAGE_URL: https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64
+        run: |
+          set -euo pipefail
+          mkdir -p "${QT_ROOT}" "${RUNNER_TEMP}/qt-downloads"
+          install_qt_archive() {
+            local name="$1"
+            local file="$2"
+            local sha256="$3"
+            local archive="${RUNNER_TEMP}/qt-downloads/${name}.7z"
+            curl -fL --retry 3 -o "${archive}" "${QT_PACKAGE_URL}/${file}"
+            echo "${sha256}  ${archive}" | shasum -a 256 -c -
+            tar -xf "${archive}" -C "${QT_ROOT}"
+          }
+          install_qt_archive qtbase \
+            "6.12.1-0-202611180803qtbase-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z" \
+            "e62976c77ce878b1aa04eac204a5e77eafe08cba7aae7fbf545f00b7df12978c"
+          install_qt_archive qtsvg \
+            "6.12.1-0-202611180803qtsvg-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z" \
+            "ea786535052c13deea2a54124572df363a5c29d4de0908995f13ce2130df3860"
+          test -f "${QT_ROOT}/lib/cmake/Qt6/Qt6Config.cmake"
+          test -f "${QT_ROOT}/lib/cmake/Qt6Svg/Qt6SvgConfig.cmake"
+          test -L "${QT_ROOT}/lib/QtCore.framework/QtCore"
 
       - name: Configure
+        env:
+          DEPS_PREFIX: ${{ runner.temp }}/canvashost-deps
+          QT_ROOT: ${{ runner.temp }}/Qt/6.12.1/macos
         run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH=""
+          export PKG_CONFIG_LIBDIR="${DEPS_PREFIX}/lib/pkgconfig"
           mkdir -p build
           cmake \
+            -G Ninja \
             -B build \
             -S . \
             -DBUILD_DOCS=OFF \
@@ -80,11 +164,13 @@ jobs:
             -DBUILD_WERROR=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DICU_ROOT="$(brew --prefix icu4c@78 2>/dev/null)" \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3 2>/dev/null)" \
-            -DOpus_ROOT_DIR="$(brew --prefix opus 2>/dev/null)" \
-            -DQt6_DIR="$(brew --prefix qtbase 2>/dev/null)/lib/cmake/Qt6" \
-            -DQt6Svg_DIR="$(brew --prefix qtsvg 2>/dev/null)/lib/cmake/Qt6Svg" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
+            -DCMAKE_PREFIX_PATH="${DEPS_PREFIX}" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L${DEPS_PREFIX}/lib" \
+            -DOPENSSL_ROOT_DIR="/usr/local/opt/openssl@3" \
+            -DOpus_ROOT_DIR="${DEPS_PREFIX}" \
+            -DQt6_DIR="${QT_ROOT}/lib/cmake/Qt6" \
+            -DQt6Svg_DIR="${QT_ROOT}/lib/cmake/Qt6Svg" \
             -DSUNSHINE_PUBLISHER_NAME="${GITHUB_REPOSITORY_OWNER}" \
             -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support"
